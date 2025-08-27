@@ -165,7 +165,10 @@ def _gripper_from_angular_inv(value):
 def _decode_aloha(data: dict, *, adapt_to_pi: bool = False) -> dict:
     # state is [left_arm_joint_angles, right_arm_joint_angles, left_arm_gripper, right_arm_gripper]
     # dim sizes: [6, 1, 6, 1]
+    # print(f"Decode aloha data: {data}")
     state = np.asarray(data["state"])
+    # print(f"Decode aloha state : {state}")
+    # input()
     state = _decode_state(state, adapt_to_pi=adapt_to_pi)
 
     def convert_image(img):
@@ -185,6 +188,9 @@ def _decode_aloha(data: dict, *, adapt_to_pi: bool = False) -> dict:
 
 
 def _decode_state(state: np.ndarray, *, adapt_to_pi: bool = False) -> np.ndarray:
+    
+    # print(f"Decode state state input: {state}")
+    # input()
     if adapt_to_pi:
         # Flip the joints.
         state = _joint_flip_mask() * state

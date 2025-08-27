@@ -21,10 +21,11 @@ import os
 import numpy as np
 from openpi_client import websocket_client_policy
 import cv2
-from lerobot.robots import make_robot_from_config
-from lerobot.robots.bi_widowxai_follower.config_bi_widowxai_follower import BiWidowXAIFollowerConfig
-from lerobot.cameras.realsense.configuration_realsense import RealSenseCameraConfig
+from lerobot.common.robot_devices.robots.utils import make_robot_from_config
+from lerobot.common.robot_devices.robots.configs import TrossenAIStationaryRobotConfig
+from lerobot.common.robot_devices.cameras.configs import IntelRealSenseCameraConfig
 from collections import defaultdict
+import torch
 
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', 'lerobot'))
 
@@ -51,30 +52,8 @@ class TrossenOpenPIBridge:
             port=policy_server_port
         )
 
-        bi_widowx_ai_config = BiWidowXAIFollowerConfig(
-            left_arm_ip_address="192.168.1.5",
-            right_arm_ip_address="192.168.1.4",
-            min_time_to_move_multiplier=4.0,
-            id="bimanual_follower",
-            cameras={
-                "top": RealSenseCameraConfig(
-                    serial_number_or_name="218622270304",
-                    width=640, height=480, fps=30, use_depth=False
-                ),
-                "bottom": RealSenseCameraConfig(
-                    serial_number_or_name="130322272628",
-                    width=640, height=480, fps=30, use_depth=False
-                ),
-                "right": RealSenseCameraConfig(
-                    serial_number_or_name="128422271347",
-                    width=640, height=480, fps=30, use_depth=False
-                ),
-                "left": RealSenseCameraConfig(
-                    serial_number_or_name="218622274938",
-                    width=640, height=480, fps=30, use_depth=False
-                ),
-            }
-        )
+         
+        bi_widowx_ai_config = TrossenAIStationaryRobotConfig(camera_interface="opencv")
         self.robot = make_robot_from_config(bi_widowx_ai_config)
         self.robot.connect()
 
@@ -82,7 +61,7 @@ class TrossenOpenPIBridge:
         self.action_chunk_idx = 0
         self.episode_step = 0
         self.is_running = False
-        self.rate_of_inference = 25  # Number of control steps per policy inference
+        self.rate_of_inference = 40  # Number of control steps per policy inference
 
         self.m=0.1
 
@@ -126,12 +105,12 @@ class TrossenOpenPIBridge:
             else:
                 action_dict[f"left_joint_{i}.pos"] = left_arm_action[i]
                 action_dict[f"right_joint_{i}.pos"] = right_arm_action[i]
-        self.robot.send_action(action_dict)
+        self.robot.send_action(torch.from_numpy(full_action))
 
     def run_episode(self, max_steps: int = 1000, task_prompt: str = "look down"):
         """Run a single episode of policy execution."""
         logger.info(f"Starting episode with prompt: '{task_prompt}'")
-        self.robot.configure()
+        # self.robot.configure()
         self.episode_step = 0
         self.action_chunk_idx = 0
         self.current_action_chunk = None
@@ -139,17 +118,22 @@ class TrossenOpenPIBridge:
 
         while self.is_running and self.episode_step < max_steps:
             start_loop_time = time.perf_counter()
-            observation_dict = self.robot.get_observation()
+            observation_dict = self.robot.capture_observation()
 
             # Extract joint positions from observation
-            joint_pos_keys = [k for k in observation_dict.keys() if k.endswith('.pos')]
-            joint_positions = np.array([observation_dict[k] for k in joint_pos_keys])
+            joint_positions = observation_dict["observation.state"].numpy()
 
 
             # Transform and resize images from all cameras
-            cameras = ['top', 'bottom', 'right', 'left']
+            cameras = [
+                'observation.images.cam_high',
+                'observation.images.cam_low',
+                'observation.images.cam_right_wrist',
+                'observation.images.cam_left_wrist'
+                ]
             for cam in cameras:
                 image_hwc = observation_dict[cam]
+                image_hwc = image_hwc.numpy()
                 image_resized = cv2.resize(image_hwc, (224, 224))
                 image_chw = np.transpose(image_resized, (2, 0, 1))
                 observation_dict[cam] = image_chw
@@ -158,10 +142,10 @@ class TrossenOpenPIBridge:
             observation = {
                 "state": joint_positions,
                 "images": {
-                    "cam_high": observation_dict['top'],
-                    "cam_low": observation_dict['bottom'],
-                    "cam_right_wrist": observation_dict['right'],
-                    "cam_left_wrist": observation_dict['left'],
+                    "cam_high": observation_dict['observation.images.cam_high'],
+                    "cam_low": observation_dict['observation.images.cam_low'],
+                    "cam_right_wrist": observation_dict['observation.images.cam_right_wrist'],
+                    "cam_left_wrist": observation_dict['observation.images.cam_left_wrist'],
                 },
                 "prompt": task_prompt
             }
@@ -170,6 +154,7 @@ class TrossenOpenPIBridge:
             if self.current_action_chunk is None or self.action_chunk_idx >= self.rate_of_inference:
                 logger.info(f"Step {self.episode_step}: Requesting new action chunk")
                 response = self.policy_client.infer(observation)
+                print(response)
                 self.current_action_chunk = response["actions"]
 
                 for k in range(50):
@@ -182,7 +167,7 @@ class TrossenOpenPIBridge:
 
             if self.m is not None:
                 if len(self.buffer[self.episode_step]) == 0:
-                    a_t = np.zeros(self.action_dim)
+                    a_t = np.zeros(14)
                 else:
                     candidates = np.array(self.buffer[self.episode_step])  # shape: (N, 14)
                     weights = self._get_weights(len(candidates))  # shape: (N,)
